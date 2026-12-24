@@ -5,6 +5,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if (MSVC)
     add_compile_options(/EHsc /utf-8)
@@ -19,6 +20,12 @@ add_library(emu_enet STATIC ${ENET_SOURCES})
 target_include_directories(emu_enet PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/enet/include")
 if (WIN32)
     target_link_libraries(emu_enet PUBLIC ws2_32 winmm)
+else()
+    target_compile_definitions(emu_enet PRIVATE
+        HAS_FCNTL=1 HAS_POLL=1 HAS_GETADDRINFO=1 HAS_GETNAMEINFO=1
+        HAS_GETHOSTBYNAME_R=1 HAS_GETHOSTBYADDR_R=1 HAS_INET_PTON=1
+        HAS_INET_NTOP=1 HAS_MSGHDR_FLAGS=1 HAS_SOCKLEN_T=1
+    )
 endif()
 
 add_library(emu_nanors STATIC

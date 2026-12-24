@@ -14,6 +14,7 @@
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <strings.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using SOCKET = int;
@@ -126,10 +127,6 @@ int mdns_service_callback(int sock, const struct sockaddr* from, size_t addrlen,
     }
     return 0;
 }
-
-#if !defined(_WIN32)
-inline int _strnicmp(const char* a, const char* b, size_t n) { return strncasecmp(a, b, n); }
-#endif
 
 } // namespace
 

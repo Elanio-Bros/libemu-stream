@@ -16,6 +16,7 @@ inline void close_sock(intptr_t s) { if (s >= 0) closesocket(static_cast<SOCKET>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <strings.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using SOCKET = int;
