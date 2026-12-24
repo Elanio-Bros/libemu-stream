@@ -1,0 +1,18 @@
+# Build & dependency outputs
+build/
+out/
+vcpkg_installed/
+third_party/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+e2e_state*/
+live_state*/
+abi_test_out*/
