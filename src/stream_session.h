@@ -119,6 +119,8 @@ private:
     // Control stream state
     uint32_t m_control_out_seq{ 0 };
     std::array<uint8_t, 16> m_legacy_input_iv{};
+    void* m_active_enet_host{ nullptr };
+    void* m_active_enet_peer{ nullptr };
 
     // Input merge state (touch, pen, abs/rel mouse -> touch & accel+gyro -> combined motion)
     bool     m_has_active_touch{ false };

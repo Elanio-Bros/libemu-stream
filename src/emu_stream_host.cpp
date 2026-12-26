@@ -87,7 +87,7 @@ int32_t api_GetInfo(EmuStreamLibraryInfo* out_info) {
         EMU_STREAM_CAP_MDNS |
         EMU_STREAM_CAP_NETWORK_ADDR;
     std::snprintf(out_info->name, sizeof(out_info->name), "Moonlight GameStream Host");
-    std::snprintf(out_info->version, sizeof(out_info->version), "0.6.0");
+    std::snprintf(out_info->version, sizeof(out_info->version), "0.6.1");
     return EMU_STREAM_OK;
 }
 

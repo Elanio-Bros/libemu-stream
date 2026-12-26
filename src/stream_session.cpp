@@ -343,7 +343,7 @@ bool StreamSession::start(std::shared_ptr<LaunchSession> launch,
         return false;
 
     if (m_enable_audio) {
-        m_audio_encoder.init(96000);
+        m_audio_encoder.init(128000);
         reed_solomon* rs = reed_solomon_new(4, 2);
         if (rs) {
             static constexpr uint8_t kNvidiaAudioParity[8] = { 0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c };
@@ -651,8 +651,6 @@ void StreamSession::send_video_packet_rtp(const EncodedVideoPacket& pkt) {
 }
 
 void StreamSession::audio_thread_func() {
-    // 5ms silence PCM fallback when no game audio is playing yet
-    const std::vector<int16_t> silence(AudioEncoder::kSamplesPerChannel * AudioEncoder::kChannels, 0);
     auto next_tick = std::chrono::steady_clock::now();
 
     while (m_running.load(std::memory_order_acquire)) {
@@ -688,12 +686,7 @@ void StreamSession::audio_thread_func() {
             }
             if (peer_ready) {
                 std::vector<uint8_t> opus_pkt;
-                if (!m_audio_encoder.pop_encoded_packet(opus_pkt)) {
-                    // Feed 5ms silence so Moonlight's audio jitter buffer stays locked
-                    m_audio_encoder.push_pcm16(silence.data(), AudioEncoder::kSampleRate, AudioEncoder::kChannels, AudioEncoder::kSamplesPerChannel);
-                    m_audio_encoder.pop_encoded_packet(opus_pkt);
-                }
-                if (!opus_pkt.empty()) {
+                if (m_audio_encoder.pop_encoded_or_silence(opus_pkt) && !opus_pkt.empty()) {
                     send_audio_packet_rtp(opus_pkt);
                 }
             }
@@ -853,6 +846,8 @@ void StreamSession::control_thread_func() {
     }
 
     ENetPeer* active_peer = nullptr;
+    m_active_enet_host = host;
+    m_active_enet_peer = nullptr;
     auto last_activity = std::chrono::steady_clock::now();
 
     ENetEvent ev{};
@@ -864,6 +859,7 @@ void StreamSession::control_thread_func() {
             last_activity = std::chrono::steady_clock::now();
             if (ev.type == ENET_EVENT_TYPE_CONNECT) {
                 active_peer = ev.peer;
+                m_active_enet_peer = active_peer;
                 enet_peer_timeout(ev.peer, ENET_PEER_TIMEOUT_LIMIT, 10000, 30000);
                 if (m_on_log) m_on_log(EMU_STREAM_LOG_INFO, "Moonlight ENet control channel connected!");
                 // Immediately request an IDR keyframe AND ask Moonlight to enable phone accelerometer + gyroscope!
@@ -874,6 +870,7 @@ void StreamSession::control_thread_func() {
             } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
                 if (m_on_log) m_on_log(EMU_STREAM_LOG_INFO, "Moonlight client disconnected");
                 active_peer = nullptr;
+                m_active_enet_peer = nullptr;
                 break;
             } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
                 const uint8_t* data = ev.packet->data;
@@ -939,6 +936,8 @@ void StreamSession::control_thread_func() {
     if (active_peer) {
         enet_peer_disconnect_now(active_peer, 0);
     }
+    m_active_enet_peer = nullptr;
+    m_active_enet_host = nullptr;
     enet_host_destroy(host);
 
     if (m_running.exchange(false, std::memory_order_acq_rel)) {
@@ -1127,9 +1126,16 @@ void StreamSession::handle_input_packet(const uint8_t* data, size_t len) {
         }
     } else if (magic == kMagicMultiController && len >= sizeof(NvMultiController)) {
         const auto* mc = reinterpret_cast<const NvMultiController*>(data);
-        if (!m_logged_gamepad && m_on_log) {
+        if (!m_logged_gamepad) {
             m_logged_gamepad = true;
-            m_on_log(EMU_STREAM_LOG_INFO, "Gamepad input active (controller #" + std::to_string(mc->controllerNumber) + ")");
+            if (m_on_log) m_on_log(EMU_STREAM_LOG_INFO, "Gamepad input active (controller #" + std::to_string(mc->controllerNumber) + ")");
+            // Replay SET_MOTION_EVENT once controller becomes active (needed on Android clients that spawn controller #0 after ENet connect!)
+            if (m_active_enet_peer && m_active_enet_host) {
+                const uint16_t cid = static_cast<uint16_t>(mc->controllerNumber >= 0 ? mc->controllerNumber : 0);
+                send_set_motion_event(m_active_enet_peer, cid, kMotionAccel, 100);
+                send_set_motion_event(m_active_enet_peer, cid, kMotionGyro, 100);
+                enet_host_flush(static_cast<ENetHost*>(m_active_enet_host));
+            }
         }
         if (m_callbacks.on_gamepad) {
             uint32_t btns = 0;
@@ -1193,7 +1199,20 @@ void StreamSession::handle_input_packet(const uint8_t* data, size_t len) {
             m_callbacks.on_motion(&ev, m_callbacks.user_data);
         }
     } else if (magic == kMagicSsCtrlArrival && len >= sizeof(SsControllerArrival)) {
-        // Motion reporting already requested on connect for controller 0
+        const auto* arr = reinterpret_cast<const SsControllerArrival*>(data);
+        if (m_on_log) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "Controller arrival #%u (type=%u, caps=0x%04x) -> requesting 100 Hz accel+gyro",
+                          static_cast<unsigned>(arr->controllerNumber),
+                          static_cast<unsigned>(arr->type),
+                          static_cast<unsigned>(arr->capabilities));
+            m_on_log(EMU_STREAM_LOG_INFO, buf);
+        }
+        if (m_active_enet_peer && m_active_enet_host) {
+            send_set_motion_event(m_active_enet_peer, arr->controllerNumber, kMotionAccel, 100);
+            send_set_motion_event(m_active_enet_peer, arr->controllerNumber, kMotionGyro, 100);
+            enet_host_flush(static_cast<ENetHost*>(m_active_enet_host));
+        }
     }
 }
 

@@ -60,13 +60,19 @@ bool VideoEncoder::try_open_encoder(const char* name, EmuStreamEncoderPref kind,
     ctx->gop_size = static_cast<int>((fps > 0 ? fps : 60) * 2);
     ctx->max_b_frames = 0;
     ctx->refs = 1;
+    ctx->colorspace = AVCOL_SPC_BT709;
+    ctx->color_primaries = AVCOL_PRI_BT709;
+    ctx->color_trc = AVCOL_TRC_BT709;
+    ctx->color_range = AVCOL_RANGE_MPEG;
     ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER; // emit Annex-B SPS/PPS inline on IDR frames!
 
     if (kind == EMU_STREAM_ENCODER_AMF) {
         ctx->pix_fmt = AV_PIX_FMT_NV12;
         av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
-        av_opt_set(ctx->priv_data, "quality", "speed", 0);
+        av_opt_set(ctx->priv_data, "profile", "high", 0);
+        av_opt_set(ctx->priv_data, "quality", "balanced", 0);
         av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+        av_opt_set_int(ctx->priv_data, "vbaq", 1, 0);
         av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
         av_opt_set_int(ctx->priv_data, "latency", 1, 0);
         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
@@ -76,22 +82,25 @@ bool VideoEncoder::try_open_encoder(const char* name, EmuStreamEncoderPref kind,
         av_opt_set_int(ctx->priv_data, "enforce_hrd", 1, 0);
     } else if (kind == EMU_STREAM_ENCODER_NVENC) {
         ctx->pix_fmt = AV_PIX_FMT_NV12;
-        av_opt_set(ctx->priv_data, "preset", "p1", 0);
+        av_opt_set(ctx->priv_data, "profile", "high", 0);
+        av_opt_set(ctx->priv_data, "preset", "p3", 0);
         av_opt_set(ctx->priv_data, "tune", "ull", 0);
         av_opt_set(ctx->priv_data, "rc", "cbr", 0);
         av_opt_set_int(ctx->priv_data, "zerolatency", 1, 0);
         av_opt_set_int(ctx->priv_data, "delay", 0, 0);
     } else if (kind == EMU_STREAM_ENCODER_QSV) {
         ctx->pix_fmt = AV_PIX_FMT_NV12;
-        av_opt_set(ctx->priv_data, "preset", "veryfast", 0);
+        av_opt_set(ctx->priv_data, "profile", "high", 0);
+        av_opt_set(ctx->priv_data, "preset", "fast", 0);
         av_opt_set_int(ctx->priv_data, "low_power", 1, 0);
         av_opt_set_int(ctx->priv_data, "async_depth", 1, 0);
     } else {
-        // libx264 low-latency software fallback
+        // libx264 low-latency software fallback (superfast keeps CABAC & deblocking for cleaner edges)
         ctx->pix_fmt = AV_PIX_FMT_YUV420P;
         ctx->thread_count = 4;
         ctx->thread_type = FF_THREAD_SLICE;
-        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+        av_opt_set(ctx->priv_data, "profile", "high", 0);
+        av_opt_set(ctx->priv_data, "preset", "superfast", 0);
         av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
         av_opt_set(ctx->priv_data, "x264-params", "repeat-headers=1:annexb=1:bframes=0:scenecut=0", 0);
     }
@@ -154,6 +163,10 @@ bool VideoEncoder::init(uint32_t width, uint32_t height, uint32_t fps, uint32_t 
     m_frame->format = m_ctx->pix_fmt;
     m_frame->width = m_ctx->width;
     m_frame->height = m_ctx->height;
+    m_frame->colorspace = AVCOL_SPC_BT709;
+    m_frame->color_primaries = AVCOL_PRI_BT709;
+    m_frame->color_trc = AVCOL_TRC_BT709;
+    m_frame->color_range = AVCOL_RANGE_MPEG;
     if (av_frame_get_buffer(m_frame, 32) < 0) {
         av_frame_free(&m_frame);
         avcodec_free_context(&m_ctx);
@@ -183,11 +196,17 @@ bool VideoEncoder::encode_frame(const uint8_t* pixels, uint32_t src_w, uint32_t 
     AVPixelFormat av_src_fmt = (src_format == EMU_STREAM_PIXEL_BGRA8_UNORM) ? AV_PIX_FMT_BGRA : AV_PIX_FMT_RGBA;
     if (!m_sws || m_sws_src_w != src_w || m_sws_src_h != src_h || m_sws_src_fmt != src_format) {
         if (m_sws) sws_freeContext(m_sws);
+        // Use high-precision Bicubic scaling + full chroma interpolation instead of FAST_BILINEAR
+        // to avoid stair-stepping/aliasing when upscaling native 854x480 GamePad output to 720p/1080p.
         m_sws = sws_getContext(
             static_cast<int>(src_w), static_cast<int>(src_h), av_src_fmt,
             m_ctx->width, m_ctx->height, m_ctx->pix_fmt,
-            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+            SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, nullptr, nullptr, nullptr);
         if (!m_sws) return false;
+        const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
+        sws_setColorspaceDetails(m_sws, coeffs, 1 /* src full-range RGB */,
+                                 coeffs, 0 /* dst MPEG limited YUV */,
+                                 0, 1 << 16, 1 << 16);
         m_sws_src_w = src_w;
         m_sws_src_h = src_h;
         m_sws_src_fmt = src_format;
