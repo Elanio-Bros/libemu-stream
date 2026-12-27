@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,11 +23,6 @@ jobs:
           git clone --depth 1 https://github.com/cgutman/enet.git third_party/enet
           git clone --depth 1 https://github.com/sleepybishop/nanors.git third_party/nanors
           git clone --depth 1 https://github.com/mjansson/mdns.git third_party/mdns
-
-      - name: Setup MSVC x64 environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
 
       - name: Cache vcpkg packages
         uses: actions/cache@v4
@@ -41,21 +36,27 @@ jobs:
         shell: pwsh
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure and build libemu-stream.dll
         shell: pwsh
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target emu-stream
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target emu-stream --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Windows archive and SHA-256
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/plugins/gamepad | Out-Null
-          Copy-Item build/libemu-stream.dll dist/plugins/gamepad/libemu-stream.dll
+          $dll = "build/Release/libemu-stream.dll"
+          if (-not (Test-Path $dll)) { $dll = "build/libemu-stream.dll" }
+          if (-not (Test-Path $dll)) { throw "libemu-stream.dll not found!" }
+          Copy-Item $dll dist/plugins/gamepad/libemu-stream.dll
           Copy-Item include/emu_stream.h dist/emu_stream.h
           Copy-Item README.md dist/README.md
-          $hash = (Get-FileHash -Algorithm SHA256 build/libemu-stream.dll).Hash.ToLowerInvariant()
+          $hash = (Get-FileHash -Algorithm SHA256 $dll).Hash.ToLowerInvariant()
           "$hash  libemu-stream.dll" | Set-Content -Path SHA256SUMS-windows.txt -Encoding ASCII
           Compress-Archive -Path dist/* -DestinationPath libemu-stream-windows-x64.zip -Force
 
