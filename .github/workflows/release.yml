@@ -11,10 +11,15 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 (required by vcpkg-tool-meson)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Fetch third-party C libraries
         shell: pwsh
@@ -37,6 +42,14 @@ jobs:
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Dump vcpkg failure logs
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path "$env:VCPKG_INSTALLATION_ROOT\buildtrees" -Recurse -Filter "*.log" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 4 |
+            ForEach-Object { Write-Host "=== $($_.FullName) ==="; Get-Content $_.FullName -Tail 80 }
 
       - name: Configure and build libemu-stream.dll
         shell: pwsh
