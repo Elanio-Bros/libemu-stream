@@ -24,6 +24,7 @@ struct NegotiatedStreamConfig {
     uint32_t control_protocol_type{ 13 };
     uint32_t audio_channels{ 2 };
     uint32_t audio_packet_duration_ms{ 5 };
+    uint32_t video_format{ 0 }; // 0 = H.264, 1 = HEVC
     std::string client_ip;
 };
 
@@ -35,10 +36,14 @@ public:
     RtspServer() = default;
     ~RtspServer();
 
-    bool start(uint16_t rtsp_port,
+    bool start(const std::string& bind_ip,
+               uint16_t rtsp_port,
                uint16_t video_port,
                uint16_t audio_port,
                uint16_t control_port,
+               uint32_t default_width,
+               uint32_t default_height,
+               bool hevc_supported,
                LogFn on_log,
                StartStreamFn on_start_stream);
     void stop();
@@ -57,10 +62,14 @@ private:
                             const char* status_text = "OK");
 
     std::atomic<bool> m_running{ false };
+    std::string m_bind_ip;
     uint16_t m_rtsp_port{ 48010 };
     uint16_t m_video_port{ 47998 };
     uint16_t m_audio_port{ 48000 };
     uint16_t m_control_port{ 47999 };
+    uint32_t m_default_width{ 854 };
+    uint32_t m_default_height{ 480 };
+    bool m_hevc_supported{ false };
 
     intptr_t m_listen_sock{ -1 };
     std::thread m_thread;

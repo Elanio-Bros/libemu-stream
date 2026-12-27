@@ -1,5 +1,6 @@
 #include "rtsp_server.h"
 #include "crypto_util.h"
+#include "mdns_advertiser.h"
 
 #include <algorithm>
 #include <cstring>
@@ -92,19 +93,27 @@ void RtspServer::queue_launch_session(std::shared_ptr<LaunchSession> session) {
     m_pending_session = std::move(session);
 }
 
-bool RtspServer::start(uint16_t rtsp_port,
+bool RtspServer::start(const std::string& bind_ip,
+                       uint16_t rtsp_port,
                        uint16_t video_port,
                        uint16_t audio_port,
                        uint16_t control_port,
+                       uint32_t default_width,
+                       uint32_t default_height,
+                       bool hevc_supported,
                        LogFn on_log,
                        StartStreamFn on_start_stream) {
     if (m_running.exchange(true))
         return true;
 
+    m_bind_ip = MdnsAdvertiser::is_specific_ipv4(bind_ip) ? bind_ip : "";
     m_rtsp_port = rtsp_port;
     m_video_port = video_port;
     m_audio_port = audio_port;
     m_control_port = control_port;
+    m_default_width = (default_width >= 128) ? default_width : 854u;
+    m_default_height = (default_height >= 128) ? default_height : 480u;
+    m_hevc_supported = hevc_supported;
     m_on_log = std::move(on_log);
     m_on_start_stream = std::move(on_start_stream);
 
@@ -122,7 +131,11 @@ bool RtspServer::start(uint16_t rtsp_port,
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (!m_bind_ip.empty()) {
+        inet_pton(AF_INET, m_bind_ip.c_str(), &addr.sin_addr);
+    } else {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    }
     addr.sin_port = htons(m_rtsp_port);
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(s, 8) != 0) {
         closesocket(s);
@@ -293,8 +306,8 @@ void RtspServer::handle_client(intptr_t sock, const std::string& client_ip) {
     }
 
     NegotiatedStreamConfig neg{};
-    neg.width = sess->width ? sess->width : 854;
-    neg.height = sess->height ? sess->height : 480;
+    neg.width = sess->width ? sess->width : m_default_width;
+    neg.height = sess->height ? sess->height : m_default_height;
     neg.fps = sess->fps ? sess->fps : 60;
     neg.client_ip = client_ip;
 
@@ -335,6 +348,10 @@ void RtspServer::handle_client(intptr_t sock, const std::string& client_ip) {
             // Support CONTROL_V2 (1) | AUDIO (4) = 5; request CONTROL_V2 (1)
             sdp << "a=x-ss-general.encryptionSupported:5\r\n";
             sdp << "a=x-ss-general.encryptionRequested:1\r\n";
+            if (m_hevc_supported) {
+                // Signals HEVC (H.265) capability to moonlight-common-c chooseVideoFormat()
+                sdp << "sprop-parameter-sets=AAAAAU\r\n";
+            }
             // Stereo Opus surround-params (2 channels, 1 stream, 1 coupled, mapping 0,1)
             sdp << "a=fmtp:97 surround-params=21101\r\n";
             send_rtsp_response(sock, *sess, cseq, {}, sdp.str());
@@ -384,6 +401,7 @@ void RtspServer::handle_client(intptr_t sock, const std::string& client_ip) {
             neg.control_protocol_type = parse_u32(args, "x-nv-general.useReliableUdp", 13);
             neg.audio_channels = parse_u32(args, "x-nv-audio.surround.numChannels", 2);
             neg.audio_packet_duration_ms = parse_u32(args, "x-nv-aqos.packetDuration", 5);
+            neg.video_format = parse_u32(args, "x-nv-vqos[0].bitStreamFormat", 0);
 
             uint32_t nv_ff = parse_u32(args, "x-nv-general.featureFlags", 135);
             if (nv_ff & 0x20u)
@@ -397,11 +415,11 @@ void RtspServer::handle_client(intptr_t sock, const std::string& client_ip) {
                 if (nv_br > 0) neg.bitrate_kbps = nv_br;
             }
 
-            // Keep dimensions even for H.264 YUV420/NV12
+            // Keep dimensions even for H.264/HEVC YUV420/NV12
             neg.width &= ~1u;
             neg.height &= ~1u;
-            if (neg.width < 128) neg.width = 854;
-            if (neg.height < 128) neg.height = 480;
+            if (neg.width < 128) neg.width = m_default_width;
+            if (neg.height < 128) neg.height = m_default_height;
 
             bool started = m_on_start_stream ? m_on_start_stream(sess, neg) : false;
             if (started) {

@@ -125,7 +125,7 @@ std::string get_local_ip_for_sock(intptr_t sock) {
     return MdnsAdvertiser::detect_local_ipv4();
 }
 
-intptr_t create_listen_socket(uint16_t port) {
+intptr_t create_listen_socket(uint16_t port, const std::string& bind_ip) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return -1;
     int yes = 1;
@@ -137,7 +137,11 @@ intptr_t create_listen_socket(uint16_t port) {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (MdnsAdvertiser::is_specific_ipv4(bind_ip)) {
+        inet_pton(AF_INET, bind_ip.c_str(), &addr.sin_addr);
+    } else {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    }
     addr.sin_port = htons(port);
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         closesocket(s);
@@ -173,10 +177,15 @@ int NvHttpServer::ssl_verify_cb(int /*preverify_ok*/, X509_STORE_CTX* /*ctx*/) {
 }
 
 bool NvHttpServer::start(const std::string& host_name,
+                         const std::string& app_name,
                          const std::string& state_dir,
+                         const std::string& bind_ip,
                          uint16_t http_port,
                          uint16_t https_port,
                          uint16_t rtsp_port,
+                         uint32_t default_width,
+                         uint32_t default_height,
+                         bool hevc_supported,
                          LogFn on_log,
                          PairingStateFn on_pairing_state,
                          LaunchFn on_launch,
@@ -185,11 +194,16 @@ bool NvHttpServer::start(const std::string& host_name,
     if (m_running.exchange(true))
         return true;
 
-    m_host_name = host_name.empty() ? "Cemu GamePad" : host_name;
+    m_host_name = host_name.empty() ? "EmuStream" : host_name;
+    m_app_name = app_name.empty() ? m_host_name : app_name;
     m_state_dir = state_dir;
+    m_bind_ip = MdnsAdvertiser::is_specific_ipv4(bind_ip) ? bind_ip : "";
     m_http_port = http_port;
     m_https_port = https_port;
     m_rtsp_port = rtsp_port;
+    m_default_width = (default_width >= 128) ? default_width : 854u;
+    m_default_height = (default_height >= 128) ? default_height : 480u;
+    m_hevc_supported = hevc_supported;
     m_on_log = std::move(on_log);
     m_on_pairing_state = std::move(on_pairing_state);
     m_on_launch = std::move(on_launch);
@@ -229,8 +243,8 @@ bool NvHttpServer::start(const std::string& host_name,
 
     SSL_CTX_set_verify(m_ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, &NvHttpServer::ssl_verify_cb);
 
-    m_http_listen_sock = create_listen_socket(m_http_port);
-    m_https_listen_sock = create_listen_socket(m_https_port);
+    m_http_listen_sock = create_listen_socket(m_http_port, m_bind_ip);
+    m_https_listen_sock = create_listen_socket(m_https_port, m_bind_ip);
     if (m_http_listen_sock < 0 || m_https_listen_sock < 0) {
         if (m_on_log) {
             m_on_log(EMU_STREAM_LOG_ERROR,
@@ -497,6 +511,10 @@ std::string NvHttpServer::handle_serverinfo(bool is_https,
     bool streaming = m_is_streaming ? m_is_streaming() : false;
     int current_game = streaming ? 1 : 0;
 
+    const std::string reported_ip = MdnsAdvertiser::is_specific_ipv4(m_bind_ip) ? m_bind_ip : local_ip;
+    const uint32_t codec_modes = m_hevc_supported ? 259u : 3u; // SCM_H264 (3) | SCM_HEVC (0x100)
+    const uint32_t max_hevc_luma = m_hevc_supported ? 1869449984u : 0u;
+
     std::ostringstream ss;
     ss << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
        << "<root status_code=\"200\">"
@@ -506,12 +524,12 @@ std::string NvHttpServer::handle_serverinfo(bool is_https,
        << "<uniqueid>" << m_creds.unique_id << "</uniqueid>"
        << "<HttpsPort>" << m_https_port << "</HttpsPort>"
        << "<ExternalPort>" << m_http_port << "</ExternalPort>"
-       << "<MaxLumaPixelsHEVC>0</MaxLumaPixelsHEVC>"
+       << "<MaxLumaPixelsHEVC>" << max_hevc_luma << "</MaxLumaPixelsHEVC>"
        << "<mac>00:00:00:00:00:00</mac>"
-       << "<LocalIP>" << local_ip << "</LocalIP>"
-       << "<ServerCodecModeSupport>3</ServerCodecModeSupport>"
+       << "<LocalIP>" << reported_ip << "</LocalIP>"
+       << "<ServerCodecModeSupport>" << codec_modes << "</ServerCodecModeSupport>"
        << "<SupportedDisplayMode>"
-       << "<DisplayMode><Width>854</Width><Height>480</Height><RefreshRate>60</RefreshRate></DisplayMode>"
+       << "<DisplayMode><Width>" << m_default_width << "</Width><Height>" << m_default_height << "</Height><RefreshRate>60</RefreshRate></DisplayMode>"
        << "<DisplayMode><Width>1280</Width><Height>720</Height><RefreshRate>60</RefreshRate></DisplayMode>"
        << "</SupportedDisplayMode>"
        << "<PairStatus>" << pair_status << "</PairStatus>"
@@ -692,7 +710,7 @@ std::string NvHttpServer::handle_pair(bool is_https, const std::unordered_map<st
 std::string NvHttpServer::handle_applist() {
     return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
            "<root status_code=\"200\">"
-           "<App><IsHdrSupported>0</IsHdrSupported><AppTitle>Cemu GamePad</AppTitle><ID>1</ID></App>"
+           "<App><IsHdrSupported>0</IsHdrSupported><AppTitle>" + xml_escape(m_app_name) + "</AppTitle><ID>1</ID></App>"
            "</root>";
 }
 
@@ -707,6 +725,8 @@ std::string NvHttpServer::handle_launch_or_resume(bool is_resume,
 
     auto sess = std::make_shared<LaunchSession>();
     sess->id = ++m_session_id_counter;
+    sess->width = m_default_width;
+    sess->height = m_default_height;
     sess->client_name = client_name.empty() ? "Moonlight" : client_name;
     if (auto it = query.find("uniqueid"); it != query.end()) sess->unique_id = it->second;
 

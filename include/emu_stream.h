@@ -62,12 +62,14 @@ enum EmuStreamCapabilityFlags
     EMU_STREAM_CAP_AUDIO_PCM16   = (1u << 3),
     EMU_STREAM_CAP_INPUT_TOUCH   = (1u << 4),
     EMU_STREAM_CAP_INPUT_GAMEPAD = (1u << 5),
-    EMU_STREAM_CAP_INPUT_MOTION  = (1u << 6),
-    EMU_STREAM_CAP_ENC_SW_X264   = (1u << 8),
-    EMU_STREAM_CAP_ENC_HW_AMF    = (1u << 9),
-    EMU_STREAM_CAP_ENC_HW_NVENC  = (1u << 10),
-    EMU_STREAM_CAP_ENC_HW_QSV    = (1u << 11),
-    EMU_STREAM_CAP_ENC_HW_VAAPI  = (1u << 12),
+    EMU_STREAM_CAP_INPUT_MOTION   = (1u << 6),
+    EMU_STREAM_CAP_HAPTICS_RUMBLE = (1u << 7),
+    EMU_STREAM_CAP_ENC_SW_X264    = (1u << 8),
+    EMU_STREAM_CAP_ENC_HW_AMF     = (1u << 9),
+    EMU_STREAM_CAP_ENC_HW_NVENC   = (1u << 10),
+    EMU_STREAM_CAP_ENC_HW_QSV     = (1u << 11),
+    EMU_STREAM_CAP_ENC_HW_VAAPI   = (1u << 12),
+    EMU_STREAM_CAP_VIDEO_HEVC     = (1u << 13),
     EMU_STREAM_CAP_PAIRING_PIN   = (1u << 16), /* UI shows PIN / Pair / Unpair controls */
     EMU_STREAM_CAP_MDNS          = (1u << 17), /* UI shows LAN mDNS discovery toggle */
     EMU_STREAM_CAP_NETWORK_ADDR  = (1u << 18), /* UI shows IP:Port & HostName fields */
@@ -293,8 +295,17 @@ typedef struct EmuStreamApi
     int32_t (*UnpairAll)(EmuStreamHandle handle);
     int32_t (*GetStatus)(EmuStreamHandle handle, EmuStreamStatus* out_status);
 
-    /* Optional backend-specific key-value option (may be NULL) */
+    /* Optional backend-specific key-value options (may be NULL).
+     * Standard keys:
+     *   SetOption: "bind_address", "app_name", "default_resolution",
+     *              "target_screen_id", "bitrate_kbps", "preserve_aspect_ratio"
+     *   GetOption: "network_adapters" (lines of "<id>\t<label>\n"), "active_ip"
+     */
     int32_t (*SetOption)(EmuStreamHandle handle, const char* key, const char* value);
+    int32_t (*GetOption)(EmuStreamHandle handle, const char* key, char* out_buf, uint32_t out_buf_size);
+
+    /* Optional haptic rumble feedback to the remote client (0..65535; may be NULL) */
+    int32_t (*SendRumble)(EmuStreamHandle handle, uint16_t low_freq, uint16_t high_freq);
 } EmuStreamApi;
 
 /* Single versioned entry point exported by the shared library */

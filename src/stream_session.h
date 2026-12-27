@@ -29,8 +29,11 @@ public:
 
     bool start(std::shared_ptr<LaunchSession> launch,
                const NegotiatedStreamConfig& neg,
+               const std::string& bind_ip,
                EmuStreamEncoderPref encoder_pref,
                bool enable_audio,
+               bool preserve_aspect_ratio,
+               uint32_t target_screen_id,
                uint16_t video_port,
                uint16_t audio_port,
                uint16_t control_port,
@@ -42,14 +45,19 @@ public:
 
     bool is_running() const { return m_running.load(std::memory_order_acquire); }
 
+    void update_live_config(uint32_t bitrate_kbps, bool enable_audio, bool preserve_aspect_ratio);
+    void set_target_screen_id(uint32_t screen_id) { m_target_screen_id.store(screen_id, std::memory_order_release); }
+    void send_rumble(uint16_t low_freq, uint16_t high_freq);
+
     void submit_video_frame(const EmuStreamVideoFrame& frame);
     void submit_audio_frame(const EmuStreamAudioFrame& frame);
 
     EmuStreamEncoderPref active_encoder() const { return m_video_encoder.active_encoder(); }
+    VideoCodec active_codec() const { return m_video_encoder.active_codec(); }
     uint64_t frames_submitted() const { return m_frames_submitted.load(std::memory_order_relaxed); }
     uint64_t frames_dropped() const { return m_frames_dropped.load(std::memory_order_relaxed); }
     float current_fps() const { return m_current_fps.load(std::memory_order_relaxed); }
-    uint32_t bitrate_kbps() const { return m_neg.bitrate_kbps; }
+    uint32_t bitrate_kbps() const { return m_video_encoder.bitrate_kbps(); }
     std::string client_name() const { return m_launch ? m_launch->client_name : ""; }
 
 private:
@@ -71,12 +79,18 @@ private:
     void send_video_packet_rtp(const EncodedVideoPacket& pkt);
     void send_audio_packet_rtp(const std::vector<uint8_t>& opus_pkt);
     void handle_input_packet(const uint8_t* data, size_t len);
+    void handle_fec_status_packet(const uint8_t* data, size_t len);
+    void send_control_encrypted(void* enet_peer, const void* plain, size_t plain_size);
     void send_set_motion_event(void* enet_peer, uint16_t controller_id, uint8_t motion_type, uint16_t report_rate_hz);
+    void send_rumble_packet(void* enet_peer, uint16_t controller_id, uint16_t low_freq, uint16_t high_freq);
+    void map_stream_to_content(float sx, float sy, float& out_x, float& out_y) const;
 
     std::atomic<bool> m_running{ false };
     std::shared_ptr<LaunchSession> m_launch;
     NegotiatedStreamConfig m_neg{};
-    bool m_enable_audio{ true };
+    std::string m_bind_ip;
+    std::atomic<bool> m_enable_audio{ true };
+    std::atomic<uint32_t> m_target_screen_id{ 0 };
     uint16_t m_video_port{ 47998 };
     uint16_t m_audio_port{ 48000 };
     uint16_t m_control_port{ 47999 };
@@ -98,15 +112,18 @@ private:
     uint32_t m_audio_peer_ip{ 0 };
     uint16_t m_audio_peer_port{ 0 };
 
-    // Latest-frame slot (non-blocking from LatteThread)
+    // Latest-frame slot (non-blocking from emulator render thread)
     std::mutex m_frame_mtx;
     std::condition_variable m_frame_cv;
     PendingFrame m_pending_frame;
 
-    // Video RTP state
+    // Video RTP & adaptive FEC state
     uint32_t m_video_seq{ 0 };
     uint64_t m_video_gcm_iv_counter{ 0 };
     std::chrono::steady_clock::time_point m_video_epoch{};
+    std::atomic<uint32_t> m_adaptive_fec_pct{ 20 };
+    std::chrono::steady_clock::time_point m_last_loss_time{};
+    std::chrono::steady_clock::time_point m_last_fec_idr_time{};
 
     // Audio RTP + FEC state
     uint16_t m_audio_seq{ 0 };
@@ -121,6 +138,10 @@ private:
     std::array<uint8_t, 16> m_legacy_input_iv{};
     void* m_active_enet_host{ nullptr };
     void* m_active_enet_peer{ nullptr };
+
+    // Pending rumble (lock-free handoff from emulator CPU thread -> control thread)
+    std::atomic<bool> m_rumble_dirty{ false };
+    std::atomic<uint32_t> m_rumble_packed{ 0 }; // low16 | (high16 << 16)
 
     // Input merge state (touch, pen, abs/rel mouse -> touch & accel+gyro -> combined motion)
     bool     m_has_active_touch{ false };

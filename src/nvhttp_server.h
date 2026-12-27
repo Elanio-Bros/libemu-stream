@@ -49,10 +49,15 @@ public:
     ~NvHttpServer();
 
     bool start(const std::string& host_name,
+               const std::string& app_name,
                const std::string& state_dir,
+               const std::string& bind_ip,
                uint16_t http_port,
                uint16_t https_port,
                uint16_t rtsp_port,
+               uint32_t default_width,
+               uint32_t default_height,
+               bool hevc_supported,
                LogFn on_log,
                PairingStateFn on_pairing_state,
                LaunchFn on_launch,
@@ -107,10 +112,15 @@ private:
 
     std::atomic<bool> m_running{ false };
     std::string m_host_name;
+    std::string m_app_name;
     std::string m_state_dir;
+    std::string m_bind_ip;
     uint16_t m_http_port{ 47989 };
     uint16_t m_https_port{ 47984 };
     uint16_t m_rtsp_port{ 48010 };
+    uint32_t m_default_width{ 854 };
+    uint32_t m_default_height{ 480 };
+    bool m_hevc_supported{ false };
 
     crypto::ServerCredentials m_creds;
     mutable std::mutex m_clients_mtx;

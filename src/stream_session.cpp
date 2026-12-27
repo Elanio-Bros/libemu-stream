@@ -1,5 +1,6 @@
 #include "stream_session.h"
 #include "crypto_util.h"
+#include "mdns_advertiser.h"
 
 #include <algorithm>
 #include <array>
@@ -47,11 +48,13 @@ constexpr uint16_t kCtrlStartB             = 0x0307;
 constexpr uint16_t kCtrlInvalidateRef      = 0x0301;
 constexpr uint16_t kCtrlLossStats          = 0x0201;
 constexpr uint16_t kCtrlInputData          = 0x0206;
+constexpr uint16_t kCtrlRumbleData         = 0x010b;
 constexpr uint16_t kCtrlTermination        = 0x0109;
 constexpr uint16_t kCtrlPeriodicPing       = 0x0200;
 constexpr uint16_t kCtrlRequestIdr         = 0x0302;
 constexpr uint16_t kCtrlEncrypted          = 0x0001;
 constexpr uint16_t kCtrlSetMotionEvent     = 0x5501;
+constexpr uint16_t kCtrlFrameFecStatus     = 0x5502;
 
 // Input magic constants (from moonlight-common-c Input.h)
 constexpr uint32_t kMagicMouseMoveAbs      = 0x00000005u;
@@ -146,6 +149,28 @@ struct ControlSetMotionEvent {
     uint16_t id;
     uint16_t reportrate;
     uint8_t  type;
+};
+
+struct ControlRumbleData {
+    ControlHeaderV2 header;
+    uint32_t useless; // 0x00C0FFEE
+    uint16_t id;
+    uint16_t lowfreq;
+    uint16_t highfreq;
+};
+
+struct SsFrameFecStatus {
+    uint32_t frameIndex;
+    uint16_t highestReceivedSequenceNumber;
+    uint16_t nextContiguousSequenceNumber;
+    uint16_t missingPacketsBeforeHighestReceived;
+    uint16_t totalDataPackets;
+    uint16_t totalParityPackets;
+    uint16_t receivedDataPackets;
+    uint16_t receivedParityPackets;
+    uint8_t  fecPercentage;
+    uint8_t  multiFecBlockIndex;
+    uint8_t  multiFecBlockCount;
 };
 
 struct NvInputHeader {
@@ -255,7 +280,7 @@ inline int16_t read_be16s(int16_t v) {
     return static_cast<int16_t>(bswap16(static_cast<uint16_t>(v)));
 }
 
-intptr_t create_udp_socket(uint16_t port, int send_buf_bytes) {
+intptr_t create_udp_socket(uint16_t port, int send_buf_bytes, const std::string& bind_ip) {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return -1;
     int yes = 1;
@@ -265,7 +290,11 @@ intptr_t create_udp_socket(uint16_t port, int send_buf_bytes) {
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (MdnsAdvertiser::is_specific_ipv4(bind_ip)) {
+        inet_pton(AF_INET, bind_ip.c_str(), &addr.sin_addr);
+    } else {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    }
     addr.sin_port = htons(port);
     if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         closesocket(s);
@@ -288,8 +317,11 @@ StreamSession::~StreamSession() {
 
 bool StreamSession::start(std::shared_ptr<LaunchSession> launch,
                           const NegotiatedStreamConfig& neg,
+                          const std::string& bind_ip,
                           EmuStreamEncoderPref encoder_pref,
                           bool enable_audio,
+                          bool preserve_aspect_ratio,
+                          uint32_t target_screen_id,
                           uint16_t video_port,
                           uint16_t audio_port,
                           uint16_t control_port,
@@ -300,7 +332,9 @@ bool StreamSession::start(std::shared_ptr<LaunchSession> launch,
 
     m_launch = std::move(launch);
     m_neg = neg;
-    m_enable_audio = enable_audio;
+    m_bind_ip = MdnsAdvertiser::is_specific_ipv4(bind_ip) ? bind_ip : "";
+    m_enable_audio.store(enable_audio, std::memory_order_release);
+    m_target_screen_id.store(target_screen_id, std::memory_order_release);
     m_video_port = video_port;
     m_audio_port = audio_port;
     m_control_port = control_port;
@@ -313,9 +347,14 @@ bool StreamSession::start(std::shared_ptr<LaunchSession> launch,
     m_video_seq = 0;
     m_video_gcm_iv_counter = 0;
     m_video_epoch = std::chrono::steady_clock::now();
+    m_adaptive_fec_pct.store(20, std::memory_order_relaxed);
+    m_last_loss_time = std::chrono::steady_clock::now();
+    m_last_fec_idr_time = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     m_audio_seq = 0;
     m_audio_ts = 0;
     m_control_out_seq = 0;
+    m_rumble_dirty.store(false, std::memory_order_relaxed);
+    m_rumble_packed.store(0, std::memory_order_relaxed);
     m_legacy_input_iv = m_launch->av_iv;
     m_has_active_touch = false;
     m_active_touch_id = 0;
@@ -339,21 +378,22 @@ bool StreamSession::start(std::shared_ptr<LaunchSession> launch,
         s_rs_inited = true;
     }
 
-    if (!m_video_encoder.init(m_neg.width, m_neg.height, m_neg.fps, m_neg.bitrate_kbps, encoder_pref, m_on_log))
+    const VideoCodec req_codec = (m_neg.video_format == 1) ? VideoCodec::HEVC : VideoCodec::H264;
+    if (!m_video_encoder.init(m_neg.width, m_neg.height, m_neg.fps, m_neg.bitrate_kbps,
+                              encoder_pref, req_codec, preserve_aspect_ratio, m_on_log))
         return false;
 
-    if (m_enable_audio) {
-        m_audio_encoder.init(128000);
-        reed_solomon* rs = reed_solomon_new(4, 2);
-        if (rs) {
-            static constexpr uint8_t kNvidiaAudioParity[8] = { 0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c };
-            std::memcpy(rs->p, kNvidiaAudioParity, sizeof(kNvidiaAudioParity));
-        }
-        m_audio_rs = rs;
+    // Always initialize audio encoder + RS so toggling audio live works seamlessly without reconnect
+    m_audio_encoder.init(128000);
+    reed_solomon* rs = reed_solomon_new(4, 2);
+    if (rs) {
+        static constexpr uint8_t kNvidiaAudioParity[8] = { 0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c };
+        std::memcpy(rs->p, kNvidiaAudioParity, sizeof(kNvidiaAudioParity));
     }
+    m_audio_rs = rs;
 
-    m_video_sock = create_udp_socket(m_video_port, 1024 * 1024);
-    m_audio_sock = create_udp_socket(m_audio_port, 256 * 1024);
+    m_video_sock = create_udp_socket(m_video_port, 1024 * 1024, m_bind_ip);
+    m_audio_sock = create_udp_socket(m_audio_port, 256 * 1024, m_bind_ip);
     if (m_video_sock < 0 || m_audio_sock < 0) {
         if (m_on_log) m_on_log(EMU_STREAM_LOG_ERROR, "Failed to bind video/audio UDP sockets");
         stop();
@@ -372,6 +412,23 @@ bool StreamSession::start(std::shared_ptr<LaunchSession> launch,
             std::to_string(m_neg.fps) + "fps, enc=" + m_video_encoder.active_encoder_name() + ")");
     }
     return true;
+}
+
+void StreamSession::update_live_config(uint32_t bitrate_kbps, bool enable_audio, bool preserve_aspect_ratio) {
+    m_enable_audio.store(enable_audio, std::memory_order_release);
+    m_video_encoder.set_preserve_aspect_ratio(preserve_aspect_ratio);
+    if (bitrate_kbps >= 500 && bitrate_kbps <= 50000) {
+        m_neg.bitrate_kbps = bitrate_kbps;
+        m_video_encoder.set_bitrate_kbps(bitrate_kbps);
+    }
+}
+
+void StreamSession::send_rumble(uint16_t low_freq, uint16_t high_freq) {
+    if (!m_running.load(std::memory_order_acquire))
+        return;
+    const uint32_t packed = static_cast<uint32_t>(low_freq) | (static_cast<uint32_t>(high_freq) << 16);
+    m_rumble_packed.store(packed, std::memory_order_relaxed);
+    m_rumble_dirty.store(true, std::memory_order_release);
 }
 
 void StreamSession::stop() {
@@ -396,6 +453,8 @@ void StreamSession::stop() {
 void StreamSession::submit_video_frame(const EmuStreamVideoFrame& frame) {
     if (!m_running.load(std::memory_order_acquire) || !frame.pixels || frame.width == 0 || frame.height == 0)
         return;
+    if (frame.screen_id != m_target_screen_id.load(std::memory_order_relaxed))
+        return;
 
     const size_t total_bytes = static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height);
     {
@@ -416,7 +475,7 @@ void StreamSession::submit_video_frame(const EmuStreamVideoFrame& frame) {
 }
 
 void StreamSession::submit_audio_frame(const EmuStreamAudioFrame& frame) {
-    if (!m_running.load(std::memory_order_acquire) || !m_enable_audio || !frame.samples)
+    if (!m_running.load(std::memory_order_acquire) || !m_enable_audio.load(std::memory_order_relaxed) || !frame.samples)
         return;
     m_audio_encoder.push_pcm16(frame.samples, frame.sample_rate, frame.channels, frame.frame_count);
 }
@@ -569,7 +628,10 @@ void StreamSession::send_video_packet_rtp(const EncodedVideoPacket& pkt) {
         uint32_t effective_pct = 0;
         uint32_t parity_shards = 0;
         if (!disable_fec && data_shards < 255) {
-            uint32_t desired_parity = std::max<uint32_t>(m_neg.min_required_fec_packets, (data_shards * 20u + 99u) / 100u);
+            const uint32_t target_fec_pct = m_adaptive_fec_pct.load(std::memory_order_relaxed);
+            uint32_t desired_parity = std::max<uint32_t>(
+                m_neg.min_required_fec_packets,
+                (data_shards * target_fec_pct + 99u) / 100u);
             if (desired_parity < 1) desired_parity = 1;
             if (data_shards + desired_parity > 255) desired_parity = 255 - data_shards;
             if (desired_parity > 0) {
@@ -678,7 +740,7 @@ void StreamSession::audio_thread_func() {
             }
         }
 
-        if (m_enable_audio) {
+        if (m_enable_audio.load(std::memory_order_relaxed)) {
             bool peer_ready = false;
             {
                 std::lock_guard lock(m_peer_mtx);
@@ -781,16 +843,9 @@ void StreamSession::send_audio_packet_rtp(const std::vector<uint8_t>& opus_pkt) 
     }
 }
 
-void StreamSession::send_set_motion_event(void* enet_peer_ptr, uint16_t controller_id, uint8_t motion_type, uint16_t report_rate_hz) {
+void StreamSession::send_control_encrypted(void* enet_peer_ptr, const void* plain, size_t plain_size) {
     auto* peer = static_cast<ENetPeer*>(enet_peer_ptr);
-    if (!peer) return;
-
-    ControlSetMotionEvent plain{};
-    plain.header.type = kCtrlSetMotionEvent;
-    plain.header.payloadLength = sizeof(ControlSetMotionEvent) - sizeof(ControlHeaderV2);
-    plain.id = controller_id;
-    plain.reportrate = report_rate_hz;
-    plain.type = motion_type;
+    if (!peer || !plain || plain_size == 0) return;
 
     std::vector<uint8_t> wire;
     if (m_neg.encryption_flags & kSsEncControlV2) {
@@ -800,20 +855,21 @@ void StreamSession::send_set_motion_event(void* enet_peer_ptr, uint16_t controll
         iv[10] = 'H';
         iv[11] = 'C';
 
-        wire.resize(sizeof(ControlEncryptedHeader) + 16 + sizeof(plain));
+        wire.resize(sizeof(ControlEncryptedHeader) + 16 + plain_size);
         auto* enc = reinterpret_cast<ControlEncryptedHeader*>(wire.data());
         enc->encryptedHeaderType = kCtrlEncrypted;
-        enc->length = static_cast<uint16_t>(sizeof(uint32_t) + 16 + sizeof(plain));
+        enc->length = static_cast<uint16_t>(sizeof(uint32_t) + 16 + plain_size);
         enc->seq = seq;
 
         uint8_t* tag = wire.data() + sizeof(ControlEncryptedHeader);
         uint8_t* ct  = tag + 16;
         if (!crypto::aes_gcm_encrypt(m_launch->gcm_key.data(), iv, 12,
-                reinterpret_cast<const uint8_t*>(&plain), sizeof(plain), ct, tag)) {
+                static_cast<const uint8_t*>(plain), plain_size, ct, tag)) {
             return;
         }
     } else {
-        wire.assign(reinterpret_cast<const uint8_t*>(&plain), reinterpret_cast<const uint8_t*>(&plain) + sizeof(plain));
+        const auto* bytes = static_cast<const uint8_t*>(plain);
+        wire.assign(bytes, bytes + plain_size);
     }
 
     ENetPacket* ep = enet_packet_create(wire.data(), wire.size(), ENET_PACKET_FLAG_RELIABLE);
@@ -821,6 +877,68 @@ void StreamSession::send_set_motion_event(void* enet_peer_ptr, uint16_t controll
         if (enet_peer_send(peer, 0, ep) != 0)
             enet_packet_destroy(ep);
     }
+}
+
+void StreamSession::send_set_motion_event(void* enet_peer_ptr, uint16_t controller_id, uint8_t motion_type, uint16_t report_rate_hz) {
+    ControlSetMotionEvent plain{};
+    plain.header.type = kCtrlSetMotionEvent;
+    plain.header.payloadLength = sizeof(ControlSetMotionEvent) - sizeof(ControlHeaderV2);
+    plain.id = controller_id;
+    plain.reportrate = report_rate_hz;
+    plain.type = motion_type;
+    send_control_encrypted(enet_peer_ptr, &plain, sizeof(plain));
+}
+
+void StreamSession::send_rumble_packet(void* enet_peer_ptr, uint16_t controller_id, uint16_t low_freq, uint16_t high_freq) {
+    ControlRumbleData plain{};
+    plain.header.type = kCtrlRumbleData;
+    plain.header.payloadLength = sizeof(ControlRumbleData) - sizeof(ControlHeaderV2);
+    plain.useless = 0x00C0FFEEu;
+    plain.id = controller_id;
+    plain.lowfreq = low_freq;
+    plain.highfreq = high_freq;
+    send_control_encrypted(enet_peer_ptr, &plain, sizeof(plain));
+}
+
+void StreamSession::handle_fec_status_packet(const uint8_t* data, size_t len) {
+    if (!data || len < sizeof(SsFrameFecStatus))
+        return;
+    const auto* st = reinterpret_cast<const SsFrameFecStatus*>(data);
+    const uint16_t total_data = bswap16(st->totalDataPackets);
+    const uint16_t recv_data = bswap16(st->receivedDataPackets);
+    const uint16_t recv_parity = bswap16(st->receivedParityPackets);
+    const uint16_t missing_before = bswap16(st->missingPacketsBeforeHighestReceived);
+
+    const auto now = std::chrono::steady_clock::now();
+    uint32_t cur_fec = m_adaptive_fec_pct.load(std::memory_order_relaxed);
+
+    if (total_data > 0 && static_cast<uint32_t>(recv_data) + static_cast<uint32_t>(recv_parity) < total_data) {
+        // Unrecoverable FEC block -> bump FEC and request an IDR (rate-limited to avoid storms)
+        const uint32_t next_fec = std::min<uint32_t>(40u, cur_fec + 10u);
+        m_adaptive_fec_pct.store(next_fec, std::memory_order_relaxed);
+        m_last_loss_time = now;
+        if (now - m_last_fec_idr_time > std::chrono::milliseconds(250)) {
+            m_last_fec_idr_time = now;
+            m_video_encoder.request_idr();
+        }
+    } else if (missing_before > 0) {
+        // Recovered loss via FEC -> keep elevated FEC headroom briefly
+        const uint32_t next_fec = std::max<uint32_t>(cur_fec, 30u);
+        m_adaptive_fec_pct.store(next_fec, std::memory_order_relaxed);
+        m_last_loss_time = now;
+    } else if (cur_fec > 20u && (now - m_last_loss_time > std::chrono::seconds(10))) {
+        const uint32_t next_fec = (cur_fec > 25u) ? (cur_fec - 5u) : 20u;
+        m_adaptive_fec_pct.store(next_fec, std::memory_order_relaxed);
+        m_last_loss_time = now;
+    }
+}
+
+void StreamSession::map_stream_to_content(float sx, float sy, float& out_x, float& out_y) const {
+    const ContentRect cr = m_video_encoder.content_rect();
+    const float span_x = std::max(0.001f, cr.u1 - cr.u0);
+    const float span_y = std::max(0.001f, cr.v1 - cr.v0);
+    out_x = std::clamp((sx - cr.u0) / span_x, 0.0f, 1.0f);
+    out_y = std::clamp((sy - cr.v0) / span_y, 0.0f, 1.0f);
 }
 
 void StreamSession::control_thread_func() {
@@ -833,7 +951,11 @@ void StreamSession::control_thread_func() {
     ENetAddress bind_addr{};
     sockaddr_in sin{};
     sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = INADDR_ANY;
+    if (!m_bind_ip.empty()) {
+        inet_pton(AF_INET, m_bind_ip.c_str(), &sin.sin_addr);
+    } else {
+        sin.sin_addr.s_addr = INADDR_ANY;
+    }
     sin.sin_port = htons(m_control_port);
     enet_address_set_address(&bind_addr, reinterpret_cast<sockaddr*>(&sin), sizeof(sin));
     enet_address_set_port(&bind_addr, m_control_port);
@@ -908,6 +1030,8 @@ void StreamSession::control_thread_func() {
 
                             if (inner_type == kCtrlInputData) {
                                 handle_input_packet(inner_payload, inner_len);
+                            } else if (inner_type == kCtrlFrameFecStatus) {
+                                handle_fec_status_packet(inner_payload, inner_len);
                             } else if (inner_type == kCtrlRequestIdr || inner_type == kCtrlInvalidateRef) {
                                 if (m_on_log) m_on_log(EMU_STREAM_LOG_INFO, "Client requested IDR keyframe");
                                 m_video_encoder.request_idr();
@@ -925,6 +1049,15 @@ void StreamSession::control_thread_func() {
                 }
                 enet_packet_destroy(ev.packet);
             }
+        }
+
+        // Flush pending rumble feedback from emulator thread safely on the ENet thread
+        if (active_peer && m_rumble_dirty.exchange(false, std::memory_order_acq_rel)) {
+            const uint32_t packed = m_rumble_packed.load(std::memory_order_relaxed);
+            const uint16_t low = static_cast<uint16_t>(packed & 0xFFFFu);
+            const uint16_t high = static_cast<uint16_t>((packed >> 16) & 0xFFFFu);
+            send_rumble_packet(active_peer, 0, low, high);
+            enet_host_flush(host);
         }
 
         if (active_peer && std::chrono::steady_clock::now() - last_activity > std::chrono::seconds(20)) {
@@ -968,8 +1101,7 @@ void StreamSession::handle_input_packet(const uint8_t* data, size_t len) {
                 EmuStreamTouchEvent ev{};
                 ev.struct_size = sizeof(ev);
                 ev.touch_id = tp->pointerId;
-                ev.x = std::clamp(tp->x, 0.0f, 1.0f);
-                ev.y = std::clamp(tp->y, 0.0f, 1.0f);
+                map_stream_to_content(tp->x, tp->y, ev.x, ev.y);
                 ev.pressure = 0.0f;
                 ev.is_down = 0;
                 ev.timestamp_ns = now_ns();
@@ -998,8 +1130,7 @@ void StreamSession::handle_input_packet(const uint8_t* data, size_t len) {
             EmuStreamTouchEvent ev{};
             ev.struct_size = sizeof(ev);
             ev.touch_id = tp->pointerId;
-            ev.x = std::clamp(tp->x, 0.0f, 1.0f);
-            ev.y = std::clamp(tp->y, 0.0f, 1.0f);
+            map_stream_to_content(tp->x, tp->y, ev.x, ev.y);
             ev.pressure = tp->pressure;
             ev.is_down = is_down ? 1u : 0u;
             ev.timestamp_ns = now_ns();
@@ -1014,8 +1145,7 @@ void StreamSession::handle_input_packet(const uint8_t* data, size_t len) {
             EmuStreamTouchEvent ev{};
             ev.struct_size = sizeof(ev);
             ev.touch_id = 0;
-            ev.x = std::clamp(pp->x, 0.0f, 1.0f);
-            ev.y = std::clamp(pp->y, 0.0f, 1.0f);
+            map_stream_to_content(pp->x, pp->y, ev.x, ev.y);
             ev.pressure = pp->pressure;
             ev.is_down = is_down ? 1u : 0u;
             ev.timestamp_ns = now_ns();
@@ -1063,8 +1193,7 @@ void StreamSession::handle_input_packet(const uint8_t* data, size_t len) {
             }
 
             m_saw_pointer_move = true;
-            m_mouse_norm_x = std::clamp(norm_x, 0.0f, 1.0f);
-            m_mouse_norm_y = std::clamp(norm_y, 0.0f, 1.0f);
+            map_stream_to_content(norm_x, norm_y, m_mouse_norm_x, m_mouse_norm_y);
             if (m_mouse_left_down && m_callbacks.on_touch) {
                 EmuStreamTouchEvent ev{};
                 ev.struct_size = sizeof(ev);

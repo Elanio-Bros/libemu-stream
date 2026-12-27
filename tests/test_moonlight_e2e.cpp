@@ -174,6 +174,18 @@ int main(int argc, char** argv) {
     EmuStreamApi api{};
     api.struct_size = sizeof(api);
     CHECK(get_api(EMU_STREAM_API_VERSION, &api) == EMU_STREAM_OK, "EmuStream_GetApi");
+    CHECK(api.SetOption != nullptr && api.GetOption != nullptr && api.SendRumble != nullptr, "Extended ABI v1 funcs");
+
+    EmuStreamLibraryInfo lib_info{};
+    lib_info.struct_size = sizeof(lib_info);
+    CHECK(api.GetInfo(&lib_info) == EMU_STREAM_OK, "GetInfo");
+    std::cout << "Probed plugin: " << lib_info.name << " v" << lib_info.version
+              << " caps=0x" << std::hex << lib_info.capabilities << std::dec << "\n";
+
+    char adapter_buf[4096]{};
+    CHECK(api.GetOption(nullptr, "network_adapters", adapter_buf, sizeof(adapter_buf)) == EMU_STREAM_OK, "GetOption network_adapters");
+    std::cout << "Adapters:\n" << adapter_buf;
+    CHECK(std::string(adapter_buf).find("Auto") != std::string::npos, "network_adapters contains Auto");
 
     EmuStreamConfig cfg{};
     cfg.struct_size = sizeof(cfg);
@@ -193,6 +205,9 @@ int main(int argc, char** argv) {
 
     EmuStreamHandle sess = nullptr;
     CHECK(api.Create(&cfg, &cbs, &sess) == EMU_STREAM_OK, "Create");
+    CHECK(api.SetOption(sess, "app_name", "Wii U GamePad") == EMU_STREAM_OK, "SetOption app_name");
+    CHECK(api.SetOption(sess, "default_resolution", "854x480") == EMU_STREAM_OK, "SetOption default_resolution");
+    CHECK(api.SetOption(sess, "preserve_aspect_ratio", "1") == EMU_STREAM_OK, "SetOption preserve_aspect_ratio");
     CHECK(api.Start(sess) == EMU_STREAM_OK, "Start");
 
     EmuStreamStatus st{};
@@ -298,7 +313,7 @@ int main(int argc, char** argv) {
     CHECK(xml_tag(sinfo_tls, "PairStatus") == "1", "HTTPS /serverinfo PairStatus=1");
 
     std::string applist = https_get(cli_ssl_ctx, https_port, "/applist?uniqueid=0123456789ABCDEF");
-    CHECK(xml_tag(applist, "AppTitle") == "Cemu GamePad", "HTTPS /applist");
+    CHECK(xml_tag(applist, "AppTitle") == "Wii U GamePad", "HTTPS /applist custom app_name");
 
     std::array<uint8_t, 16> rikey{};
     for (int i = 0; i < 16; ++i) rikey[i] = static_cast<uint8_t>(0xA0 + i);
@@ -333,11 +348,17 @@ int main(int argc, char** argv) {
         "SETUP streamid=control/13/0 RTSP/1.0\r\nCSeq: 5\r\nSession: DEADBEEFCAFE\r\nTransport: unicast;X-GS-ClientPort=50000-50001\r\n\r\n");
     CHECK(r_sc.find("X-SS-Connect-Data:") != std::string::npos, "RTSP SETUP control");
 
+    // Test ultrawide viewport (1600x720) with 854x480 source (pillarbox) + HEVC when supported!
+    const bool use_hevc = (lib_info.capabilities & EMU_STREAM_CAP_VIDEO_HEVC) != 0;
+    if (use_hevc) {
+        CHECK(r_desc.find("sprop-parameter-sets=AAAAAU") != std::string::npos, "RTSP DESCRIBE HEVC sprop");
+    }
     std::string sdp =
-        "a=x-nv-video[0].clientViewportWd:854\r\n"
-        "a=x-nv-video[0].clientViewportHt:480\r\n"
+        "a=x-nv-video[0].clientViewportWd:1600\r\n"
+        "a=x-nv-video[0].clientViewportHt:720\r\n"
         "a=x-nv-video[0].maxFPS:60\r\n"
         "a=x-nv-video[0].packetSize:1392\r\n"
+        "a=x-nv-vqos[0].bitStreamFormat:" + std::string(use_hevc ? "1" : "0") + "\r\n"
         "a=x-ml-video.configuredBitrateKbps:6000\r\n"
         "a=x-ss-general.encryptionEnabled:5\r\n";
     std::string r_ann = rtsp_transact_enc(rtsp_port, rikey, rtsp_seq,
@@ -362,7 +383,12 @@ int main(int argc, char** argv) {
     sendto(vsock, ping, 4, 0, reinterpret_cast<sockaddr*>(&vdst), sizeof(vdst));
     sendto(asock, ping, 4, 0, reinterpret_cast<sockaddr*>(&adst), sizeof(adst));
 
-    // Submit a few synthetic 854x480 RGBA frames
+    // Test live UpdateConfig (bitrate change) + SendRumble mid-stream!
+    cfg.bitrate_kbps = 9000;
+    CHECK(api.UpdateConfig(sess, &cfg) == EMU_STREAM_OK, "Live UpdateConfig bitrate");
+    CHECK(api.SendRumble(sess, 0x6000, 0xA000) == EMU_STREAM_OK, "Live SendRumble");
+
+    // Submit a few synthetic 854x480 RGBA frames (pillarboxed into 1600x720!)
     std::vector<uint8_t> rgba(854 * 480 * 4, 0x7F);
     for (int f = 0; f < 5; ++f) {
         EmuStreamVideoFrame vf{};
@@ -372,6 +398,7 @@ int main(int argc, char** argv) {
         vf.height = 480;
         vf.stride = 854 * 4;
         vf.format = EMU_STREAM_PIXEL_RGBA8_UNORM;
+        vf.screen_id = 0;
         vf.frame_index = static_cast<uint64_t>(f + 1);
         api.SubmitVideoFrame(sess, &vf);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));

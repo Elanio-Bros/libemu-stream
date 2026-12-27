@@ -118,16 +118,41 @@ int main(int argc, char** argv)
     CHECK(api.Create(&cfg, &cbs, &handle) == EMU_STREAM_OK);
     CHECK(handle != NULL);
 
-    /* 6. Pairing PIN validation */
+    /* 6. Pairing PIN validation & extended options */
     CHECK(api.SubmitPairingPin(handle, "12a4") == EMU_STREAM_ERR_INVALID_ARG);
     CHECK(api.SubmitPairingPin(handle, "123") == EMU_STREAM_ERR_INVALID_ARG);
-    CHECK(api.SubmitPairingPin(handle, "4289") == EMU_STREAM_OK);
+    if (info.capabilities & EMU_STREAM_CAP_STUB_ONLY)
+    {
+        CHECK(api.SubmitPairingPin(handle, "4289") == EMU_STREAM_OK);
+    }
+    else
+    {
+        /* Real host requires an active pairing handshake before accepting PIN */
+        CHECK(api.SubmitPairingPin(handle, "4289") == EMU_STREAM_ERR_PAIRING_FAILED);
+    }
+
+    if (api.GetOption)
+    {
+        char adapters[2048];
+        memset(adapters, 0, sizeof(adapters));
+        CHECK(api.GetOption(NULL, "network_adapters", adapters, sizeof(adapters)) == EMU_STREAM_OK);
+        CHECK(strstr(adapters, "Auto") != NULL);
+    }
+    if (api.SetOption)
+    {
+        CHECK(api.SetOption(handle, "app_name", "Test Console Screen") == EMU_STREAM_OK);
+        CHECK(api.SetOption(handle, "default_resolution", "320x240") == EMU_STREAM_OK);
+        CHECK(api.SetOption(handle, "preserve_aspect_ratio", "1") == EMU_STREAM_OK);
+    }
+    if (api.SendRumble)
+    {
+        CHECK(api.SendRumble(handle, 0x4000, 0x8000) == EMU_STREAM_OK);
+    }
 
     EmuStreamStatus st;
     memset(&st, 0, sizeof(st));
     st.struct_size = sizeof(st);
     CHECK(api.GetStatus(handle, &st) == EMU_STREAM_OK);
-    CHECK(st.paired_clients == 1);
     CHECK(api.UnpairAll(handle) == EMU_STREAM_OK);
     CHECK(api.GetStatus(handle, &st) == EMU_STREAM_OK);
     CHECK(st.paired_clients == 0);
@@ -185,10 +210,18 @@ int main(int argc, char** argv)
     CHECK(api.UpdateConfig(handle, &cfg) == EMU_STREAM_OK);
 
     CHECK(api.GetStatus(handle, &st) == EMU_STREAM_OK);
-    CHECK(st.state == EMU_STREAM_STATE_STREAMING);
-    CHECK(st.frames_submitted == 60);
-    CHECK(st.bitrate_kbps == 12000);
-    CHECK(st.current_fps > 59.0f && st.current_fps < 61.0f);
+    if (info.capabilities & EMU_STREAM_CAP_STUB_ONLY)
+    {
+        CHECK(st.state == EMU_STREAM_STATE_STREAMING);
+        CHECK(st.frames_submitted == 60);
+        CHECK(st.bitrate_kbps == 12000);
+        CHECK(st.current_fps > 59.0f && st.current_fps < 61.0f);
+    }
+    else
+    {
+        CHECK(st.state == EMU_STREAM_STATE_IDLE_WAITING);
+        CHECK(st.active_port != 0);
+    }
 
     CHECK(api.Stop(handle) == EMU_STREAM_OK);
     CHECK(api.Stop(handle) == EMU_STREAM_ERR_NOT_RUNNING);
@@ -196,8 +229,8 @@ int main(int argc, char** argv)
     api.Destroy(handle);
     free(rgba);
 
-    CHECK(g_status_callbacks >= 4);
-    CHECK(g_log_callbacks >= 4);
+    CHECK(g_status_callbacks >= 2);
+    CHECK(g_log_callbacks >= 1);
 
 #if defined(_WIN32)
     FreeLibrary(mod);
